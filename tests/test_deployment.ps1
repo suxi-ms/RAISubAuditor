@@ -101,7 +101,7 @@ try {
     Assert-True ($deployedConfig.subscriptions.Count -eq 4) 'Serialized job configuration must retain all subscriptions'
     Assert-True ($deployedConfig.repositories.Count -eq 5) 'Serialized job configuration must retain all repositories'
     $emailSetting = $jobEnvironment | Where-Object name -EQ 'EMAIL_TO'
-    Assert-True ($emailSetting.value -ceq 'coreairaifte@microsoft.com;suxi@microsoft.com;rai-team@service.microsoft.com') 'Fallback recipient must come from the configured list'
+    Assert-True ($emailSetting.value -ceq 'coreairaifte@microsoft.com;suxi@microsoft.com;rai-team@service.microsoft.com;Paul.Chapman@microsoft.com') 'Fallback recipient must come from the configured list'
     $alertDeployment = @($global:raiMonitorTestCliCalls | Where-Object { $_ -contains 'deployment' -and ($_ -join ' ').Contains('alerts.bicep') })
     Assert-True ($alertDeployment.Count -eq 1 -and $alertDeployment[0] -contains 'recipients=coreairaifte@microsoft.com') 'Failure alert must use the configured recipient list'
     Assert-True (-not ($jobEnvironment | Where-Object name -EQ 'SUBSCRIPTION_ID')) 'Hosting ID must not replace the scan list'

@@ -34,7 +34,9 @@ def test_bundled_defaults_use_exact_subscriptions_repositories_and_recipients(mo
         "Kensho", "Cognitive Services Anomaly Finder API", "RAI AI Integrity Dev", "OpenAI RAI Dev",
     ]
     assert all(
-        sub.email_to == "coreairaifte@microsoft.com;suxi@microsoft.com;rai-team@service.microsoft.com"
+        sub.email_to == (
+            "coreairaifte@microsoft.com;suxi@microsoft.com;rai-team@service.microsoft.com;Paul.Chapman@microsoft.com"
+        )
         for sub in config.subscriptions
     )
     assert config.repositories == (
