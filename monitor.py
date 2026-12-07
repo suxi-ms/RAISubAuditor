@@ -31,17 +31,23 @@ LOG = logging.getLogger("rai-devsub-monitor")
 # Failures anticipated from Azure APIs. Any other exception is a bug; it is still contained to one resource or
 # subscription so the rest of the run completes, but it is logged with a traceback.
 EXPECTED_ERRORS = (requests.RequestException, RuntimeError, ValueError, AzureError)
-COST_MIN_INTERVAL = 1.0
-COST_INITIAL_INTERVAL = 5.0
-COST_MAX_INTERVAL = 300.0
-COST_THROTTLE_INTERVAL = 30.0
-COST_RECOVERY_SUCCESSES = 3
-COST_RECOVERY_FACTOR = 0.9
-# Cost Management query quotas are per tenant (600 QPU/hour) and shared with every caller in the tenant. This is the
-# default wait for cost queries outside the job's main flow (for example local runs of collect_subscription).
+# Cost Management throttling. Its query quotas are per tenant (12 QPU per 10 s, 60 per minute, 600 per hour) and
+# shared with every caller in the Microsoft tenant; a separate request quota is kept per client type.
+# Identifying the job gives it its own client-type quota instead of the shared default one.
+COST_CLIENT_TYPE = "RAISubAuditor"
+# At least this long between the job's own cost requests: the tightest shared quota is a 10-second window.
+COST_REQUEST_SPACING_SECONDS = 10.0
+# A 429 asking for at most this long is a short window that refills; longer means an hourly quota is exhausted, so
+# the job reports costs as HTTP 429 instead of holding the run.
+COST_LONG_WAIT_SECONDS = 300.0
+# Waits without a server retry-after header back off from 10 s up to this.
+COST_FALLBACK_MAX_WAIT_SECONDS = 120.0
+# Cost requests retry until their time budget ends; this only bounds a misbehaving server.
+COST_MAX_ATTEMPTS = 100
+# The default wait for cost queries outside the job's main flow (for example local runs of collect_subscription).
 COST_RETRY_BUDGET_SECONDS = 5400
-# The job waits at most this long per cost query, then reports the subscription with its costs marked HTTP 429.
-COST_FIRST_PASS_BUDGET_SECONDS = 300
+# The job waits at most this long per cost query (short waits only), then reports the costs as HTTP 429.
+COST_FIRST_PASS_BUDGET_SECONDS = 900
 COST_CACHE_PREFIX = "cost-cache"
 # The Activity Log is read one UTC day per request chain, in parallel; it throttles (HTTP 429) beyond a few readers.
 ACTIVITY_LOG_WORKERS = 3
@@ -275,7 +281,8 @@ ACTIVITY_RULES: dict[str, MetricRule] = {
 }
 
 
-def retry_delay(headers: Any, fallback: float, *, minimum: float = 0.0) -> float:
+def server_retry_after(headers: Any) -> float | None:
+    """The longest wait requested by ``Retry-After`` or any ``x-ms-ratelimit-*-retry-after`` header, if any."""
     delays: list[float] = []
     for name, value in headers.items():
         normalized = name.lower()
@@ -292,7 +299,67 @@ def retry_delay(headers: Any, fallback: float, *, minimum: float = 0.0) -> float
                 continue
         if math.isfinite(delay) and delay >= 0:
             delays.append(delay)
-    return max(minimum, max(delays, default=fallback)) + random.uniform(0, 5)
+    return max(delays, default=None)
+
+
+def retry_delay(headers: Any, fallback: float, *, minimum: float = 0.0) -> float:
+    delay = server_retry_after(headers)
+    return max(minimum, fallback if delay is None else delay) + random.uniform(0, 5)
+
+
+COST_HEADER_PREFIX = "x-ms-ratelimit-"
+QPU_WINDOW_SECONDS = {"queriesper10sec": 10.0, "queriespermin": 60.0, "queriesperhour": 3600.0}
+
+
+def cost_quota_remaining(headers: Any) -> dict[str, int]:
+    """Remaining Cost Management quotas from response headers, e.g. {"QueriesPer10Sec": 0, "clienttype": 1997}.
+
+    ``qpu-remaining`` lists the per-tenant QPU windows; ``remaining-...-<scope>-requests`` holds per-scope request
+    quotas (client type, entity, tenant)."""
+    remaining: dict[str, int] = {}
+    for name, value in headers.items():
+        normalized = name.lower()
+        if not normalized.startswith(COST_HEADER_PREFIX) or "costmanagement" not in normalized:
+            continue
+        if normalized.endswith("qpu-remaining"):
+            label = None
+        elif normalized.startswith(f"{COST_HEADER_PREFIX}remaining-") and normalized.endswith("-requests"):
+            label = normalized.rsplit("costmanagement-", 1)[-1].removesuffix("-requests")
+        else:
+            continue
+        for part in str(value).split(","):
+            key, _, count = part.partition(":")
+            try:
+                remaining[label or key.strip()] = int(count.strip())
+            except ValueError:
+                continue
+    return remaining
+
+
+def cost_throttle_summary(headers: Any) -> str:
+    """Which Cost Management quota is exhausted and what the server asked for, for logs."""
+    remaining = cost_quota_remaining(headers)
+    exhausted = [name for name, count in remaining.items() if count <= 0]
+    waits = [
+        f"{name.lower().removeprefix(COST_HEADER_PREFIX + 'microsoft.costmanagement-').removesuffix('-retry-after')}"
+        f"={value}s"
+        for name, value in headers.items()
+        if name.lower().endswith("retry-after")
+    ]
+    return (
+        f"exhausted: {', '.join(exhausted) or 'not reported'}; "
+        f"remaining: {', '.join(f'{name}={count}' for name, count in remaining.items()) or 'not reported'}; "
+        f"server retry-after: {', '.join(waits) or 'none'}"
+    )
+
+
+def cost_quota_wait(headers: Any) -> float:
+    """Seconds to wait before the next cost request when a successful response reports an empty QPU window."""
+    return max(
+        (QPU_WINDOW_SECONDS[name.lower()] for name, count in cost_quota_remaining(headers).items()
+         if count <= 0 and name.lower() in QPU_WINDOW_SECONDS),
+        default=0.0,
+    )
 
 
 class ArmClient:
@@ -300,9 +367,8 @@ class ArmClient:
         self.credential = credential
         self._token_provider = get_bearer_token_provider(credential, "https://management.azure.com/.default")
         self.session = requests.Session()
-        self._cost_interval = COST_INITIAL_INTERVAL
+        # Shared across subscriptions, so one subscription's cooldown also paces the next one's queries.
         self._cost_next_request_at = 0.0
-        self._cost_successes = 0
 
     def _wait_for_cost_slot(self, deadline: float) -> None:
         now = time.monotonic()
@@ -317,18 +383,8 @@ class ArmClient:
             LOG.info("Cost Management pacing: waiting %.1fs before the next request", wait)
             time.sleep(wait)
 
-    def _cost_succeeded(self) -> None:
-        self._cost_successes += 1
-        if self._cost_successes == COST_RECOVERY_SUCCESSES:
-            previous = self._cost_interval
-            self._cost_interval = max(COST_MIN_INTERVAL, previous * COST_RECOVERY_FACTOR)
-            self._cost_successes = 0
-            if self._cost_interval < previous:
-                LOG.info(
-                    "Cost Management pacing: %d successful requests; reducing interval from %.1fs to %.1fs",
-                    COST_RECOVERY_SUCCESSES, previous, self._cost_interval,
-                )
-        self._cost_next_request_at = time.monotonic() + self._cost_interval
+    def _defer_cost_requests(self, seconds: float) -> None:
+        self._cost_next_request_at = max(self._cost_next_request_at, time.monotonic() + seconds)
 
     def request(
         self, method: str, url: str, *, retry_budget: float = 180,
@@ -339,52 +395,63 @@ class ArmClient:
         deadline = time.monotonic() + retry_budget
         custom_headers = kwargs.pop("headers", {})
         cost_query = cost_management or "/microsoft.costmanagement/" in url.lower()
-        for attempt in range(12):
+        attempts = COST_MAX_ATTEMPTS if cost_query else 12
+        for attempt in range(attempts):
             if cost_query:
                 self._wait_for_cost_slot(deadline)
             token = self._token_provider()
             headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            if cost_query:
+                headers["ClientType"] = COST_CLIENT_TYPE
             headers.update(custom_headers)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError("ARM retry time budget exhausted")
             try:
                 response = self.session.request(method, url, headers=headers, timeout=min(120, remaining), **kwargs)
-                if cost_query and response.status_code >= 400:
-                    self._cost_successes = 0
+                if cost_query:
+                    self._defer_cost_requests(COST_REQUEST_SPACING_SECONDS)
                 if response.status_code not in (429, 500, 502, 503, 504):
                     response.raise_for_status()
-                    if cost_query:
-                        self._cost_succeeded()
+                    if cost_query and (quota_wait := cost_quota_wait(response.headers)):
+                        LOG.info(
+                            "Cost Management quota window empty (%s); next cost request waits %.0fs",
+                            cost_throttle_summary(response.headers), quota_wait,
+                        )
+                        self._defer_cost_requests(quota_wait)
                     return response
                 retry_headers = response.headers
                 reason = f"HTTP {response.status_code}"
-                if cost_query and response.status_code == 429:
-                    self._cost_interval = min(
-                        COST_MAX_INTERVAL, max(COST_THROTTLE_INTERVAL, self._cost_interval * 2),
-                    )
-                    LOG.warning(
-                        "Cost Management HTTP 429: slowing request interval to %.1fs", self._cost_interval,
-                    )
                 response.close()
             except (requests.Timeout, requests.ConnectionError) as exc:
                 if cost_query:
-                    self._cost_successes = 0
+                    self._defer_cost_requests(COST_REQUEST_SPACING_SECONDS)
                 retry_headers = {}
                 reason = type(exc).__name__
-            fallback = min(30 * 2**attempt, 300) if cost_query else min(2**attempt, 60)
-            wait = retry_delay(retry_headers, fallback, minimum=self._cost_interval if cost_query else 0.0)
             if cost_query:
-                # Retain server cooldowns even if this request fails, so the next subscription cannot retry early.
-                self._cost_next_request_at = max(self._cost_next_request_at, time.monotonic() + wait)
-            if attempt == 11:
-                raise RuntimeError(f"ARM request failed after 12 attempts: {reason}")
+                server_wait = server_retry_after(retry_headers)
+                fallback = min(COST_REQUEST_SPACING_SECONDS * 2**attempt, COST_FALLBACK_MAX_WAIT_SECONDS)
+                wait = max(COST_REQUEST_SPACING_SECONDS, fallback if server_wait is None else server_wait)
+                wait += random.uniform(1, 3)
+                if reason == "HTTP 429":
+                    LOG.warning(
+                        "Cost Management HTTP 429 (%s); waiting %.1fs", cost_throttle_summary(retry_headers), wait,
+                    )
+                # Keep the cooldown even if this request gives up, so the next subscription cannot retry early.
+                self._defer_cost_requests(wait)
+                if server_wait is not None and server_wait > COST_LONG_WAIT_SECONDS:
+                    raise RuntimeError(
+                        f"ARM retry time budget exhausted: {reason}; Cost Management requires a long wait "
+                        f"({wait:.1f}s); an hourly quota is likely exhausted"
+                    )
+            else:
+                wait = retry_delay(retry_headers, min(2**attempt, 60))
+            if attempt == attempts - 1:
+                raise RuntimeError(f"ARM request failed after {attempts} attempts: {reason}")
             if wait >= deadline - time.monotonic():
-                raise RuntimeError(
-                    f"ARM retry time budget exhausted: {reason}; required wait {wait:.1f}s"
-                )
-            LOG.warning("Transient ARM failure %s; retrying in %.1fs (attempt %d/12)", reason, wait, attempt + 1)
+                raise RuntimeError(f"ARM retry time budget exhausted: {reason}; required wait {wait:.1f}s")
             if not cost_query:
+                LOG.warning("Transient ARM failure %s; retrying in %.1fs (attempt %d/12)", reason, wait, attempt + 1)
                 time.sleep(wait)
         raise RuntimeError("ARM retry attempts exhausted")
 
@@ -1556,10 +1623,19 @@ def render_trends_html(trends: dict[str, Any] | None) -> str:
             bar_chart(days, series, "blue", lambda value: money(value, currency), zero_baseline=True), "blue",
         ))
     else:
-        boxes.append(chart_box(
-            "Daily cost (whole subscription)", "n/a",
-            html.escape(f"Cost trend unavailable: {cost.get('error', 'not collected')}."), "", "gray",
-        ))
+        reason = f"Cost trend unavailable: {cost.get('error', 'not collected')}."
+        if "resourceTotal" in cost:
+            boxes.append(chart_box(
+                "Daily cost (whole subscription)",
+                f"{html.escape(cost['currency'])} {cost['resourceTotal']:,.0f}",
+                html.escape(
+                    f"{reason} Shown instead: the {len(days)}-day total of resource-attributed costs, which excludes "
+                    "charges not tied to a resource."
+                ),
+                "", "amber",
+            ))
+        else:
+            boxes.append(chart_box("Daily cost (whole subscription)", "n/a", html.escape(reason), "", "gray"))
     inventory = trends.get("inventory") or {}
     for key, title, tone, created_key, deleted_key in (
         ("resourceGroups", "Resource groups", "purple", "createdResourceGroups", "deletedResourceGroups"),
@@ -2094,6 +2170,24 @@ def trend_error(exc: Exception) -> str:
     return "could not be retrieved; see the job logs"
 
 
+def fetch_daily_costs(
+    client: ArmClient, subscription_id: str, start: datetime, end: datetime,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """The subscription's daily cost rows (its overall and daily cost), or None and a reader-facing reason.
+
+    One small query (about 30 rows); never raises, so a failure only leaves the cost tile and chart unavailable."""
+    try:
+        return cached_cost_rows(
+            client, subscription_id, start, end, budget=COST_FIRST_PASS_BUDGET_SECONDS, daily=True,
+        ), ""
+    except Exception as exc:
+        LOG.warning(
+            "Daily cost for %s is unavailable: %s", subscription_id, exc,
+            exc_info=not isinstance(exc, EXPECTED_ERRORS),
+        )
+        return None, trend_error(exc)
+
+
 def collect_trends(
     client: ArmClient,
     subscription_id: str,
@@ -2101,22 +2195,35 @@ def collect_trends(
     end: datetime,
     usage: list[dict[str, Any]] | None,
     rows: list[dict[str, Any]] | None,
+    daily: tuple[list[dict[str, Any]] | None, str] | None = None,
 ) -> dict[str, Any]:
     """30-day daily cost, resource-count and resource-group-count series. Best effort: a failed part is reported as
-    unavailable with its reason and never blocks the report."""
+    unavailable with its reason and never blocks the report.
+
+    ``daily`` is the result of fetching the daily costs at the start of the run; when it is missing or failed, the
+    query is tried once more here. If it still fails, the per-resource rows give a resource-attributed total."""
     trends: dict[str, Any] = {
         "days": [(start + timedelta(days=offset)).date().isoformat() for offset in range((end - start).days)],
     }
+    daily_rows, daily_error = daily if daily is not None else (None, "")
+    if daily_rows is None:
+        daily_rows, daily_error = fetch_daily_costs(client, subscription_id, start, end)
     try:
-        daily = cached_cost_rows(client, subscription_id, start, end, budget=COST_FIRST_PASS_BUDGET_SECONDS, daily=True)
-        series, currency = daily_cost_series(daily, start, end)
+        if daily_rows is None:
+            raise LookupError(daily_error)
+        series, currency = daily_cost_series(daily_rows, start, end)
         trends["cost"] = {"daily": series, "currency": currency, "total": round(sum(series), 2)}
     except Exception as exc:
-        LOG.warning(
-            "Daily cost trend for %s is unavailable: %s", subscription_id, exc,
-            exc_info=not isinstance(exc, EXPECTED_ERRORS),
-        )
-        trends["cost"] = {"error": trend_error(exc)}
+        if not isinstance(exc, LookupError):
+            LOG.warning("Daily cost for %s could not be summarized: %s", subscription_id, exc, exc_info=True)
+            daily_error = trend_error(exc)
+        trends["cost"] = {"error": daily_error}
+        try:
+            if rows:
+                trends["cost"]["resourceTotal"] = round(sum(resource_costs(rows).values()), 2)
+                trends["cost"]["currency"] = next((str(row.get("Currency") or "USD") for row in rows), "USD")
+        except Exception as total_exc:
+            LOG.warning("Resource-attributed total for %s failed: %s", subscription_id, total_exc, exc_info=True)
     try:
         resources = subscription_resources(client, subscription_id) if usage is None else [
             {"id": item["resource_id"], "type": item["resource_type"], "createdTime": item.get("created_time")}
@@ -2310,6 +2417,12 @@ def render_html(
             f"{html.escape(trend_cost['currency'])} {trend_cost['total']:,.0f}", "Subscription cost",
             f"All charges, last {len(trend_cost['daily'])} days", "blue",
         ))
+    elif "resourceTotal" in trend_cost:
+        tiles.insert(0, (
+            f"{html.escape(trend_cost['currency'])} {trend_cost['resourceTotal']:,.0f}", "Resource-attributed cost",
+            f"Last {(end - start).days} days; excludes charges not tied to a resource", "amber",
+        ))
+    subscription_cost_known = "total" in trend_cost
 
     takeaways: list[str] = []
     if groups is not None:
@@ -2359,9 +2472,17 @@ def render_html(
         heading("Summary", 2)
         + (
             callout(
-                f"<strong>Costs unavailable ({COST_UNAVAILABLE_LABEL}).</strong> Cost Management throttled this run "
-                "(tenant-wide query quota), so this report has no costs. Idle candidates and needs-review items are "
-                "based on usage only, across all resources. Costs return in the next scheduled report.",
+                (
+                    f"<strong>Per-resource costs unavailable ({COST_UNAVAILABLE_LABEL}).</strong> Cost Management "
+                    "throttled this run (tenant-wide query quota). The subscription's overall cost and daily cost "
+                    "below are complete; only the cost of individual resources is missing. Idle candidates and "
+                    "needs-review items are based on usage only, across all resources. Costs return in the next "
+                    "scheduled report."
+                ) if subscription_cost_known else (
+                    f"<strong>Costs unavailable ({COST_UNAVAILABLE_LABEL}).</strong> Cost Management throttled this run "
+                    "(tenant-wide query quota), so this report has no costs. Idle candidates and needs-review items are "
+                    "based on usage only, across all resources. Costs return in the next scheduled report."
+                ),
                 "amber",
             ) if cost_pending else ""
         )
@@ -3027,10 +3148,11 @@ def main() -> None:
         LOG.info("Execution attempt %d of %d", attempt, retry_limit + 1)
 
     try:
-        # Phase 1: one cost query per subscription up front (cached for COST_CACHE_HOURS), which also finds
-        # permission problems before scanning. Throttling (HTTP 429) is not a blocker: after
-        # COST_FIRST_PASS_BUDGET_SECONDS the subscription is reported with its costs marked HTTP 429.
+        # Phase 1a: the overall and daily cost of every subscription first. It is one small query per subscription
+        # and feeds the cost tile and chart, so it gets the first, least contended slots of the run.
         cost_data: dict[str, list[dict[str, Any]] | None] = {}
+        daily_costs: dict[str, tuple[list[dict[str, Any]] | None, str]] = {}
+        eligible: list[SubscriptionConfig] = []
         active: list[SubscriptionConfig] = []
         for subscription in config.subscriptions:
             state = ledger.state(subscription.id)
@@ -3048,6 +3170,13 @@ def main() -> None:
                 )
                 failures.append(subscription.id)
                 continue
+            eligible.append(subscription)
+        for subscription in eligible:
+            daily_costs[subscription.id] = fetch_daily_costs(client, subscription.id, start, end)
+        # Phase 1b: one per-resource cost query per subscription (cached for COST_CACHE_HOURS), which also finds
+        # permission problems before scanning. Throttling (HTTP 429) is not a blocker: after
+        # COST_FIRST_PASS_BUDGET_SECONDS the subscription is reported with its per-resource costs marked HTTP 429.
+        for subscription in eligible:
             try:
                 cost_data[subscription.id] = cached_cost_rows(
                     client, subscription.id, start, end, budget=COST_FIRST_PASS_BUDGET_SECONDS,
@@ -3108,7 +3237,7 @@ def main() -> None:
                 LOG.warning("Resource group listing failed for %s (%s)", subscription.id, type(exc).__name__)
                 resource_groups = None
             # Charts only; collect_trends reports its own failures as unavailable and never raises.
-            trends = collect_trends(client, subscription.id, start, end, usage, rows)
+            trends = collect_trends(client, subscription.id, start, end, usage, rows, daily_costs.get(subscription.id))
             try:
                 deliver_subscription_report(
                     credential, subscription, findings, usage, start, end, scan_threshold,

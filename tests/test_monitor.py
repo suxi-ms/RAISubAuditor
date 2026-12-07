@@ -563,57 +563,6 @@ def test_arm_retries_cost_throttling_with_server_delay(retry_clock) -> None:
     assert client.session.request.call_args.kwargs["headers"]["Custom"] == "preserved"
 
 
-def test_cost_pacing_gradually_speeds_up_without_throttling(retry_clock):
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    starts = []
-
-    def request(*args, **kwargs):
-        starts.append(retry_clock.now)
-        return arm_response(200)
-
-    client.session.request.side_effect = request
-    for subscription in range(100):
-        client.request("POST", f"/subscriptions/{subscription}/providers/Microsoft.CostManagement/query")
-    assert starts[:7] == pytest.approx([0, 5, 10, 14.5, 19, 23.5, 27.55])
-    assert retry_clock.sleeps[-1] == pytest.approx(1)
-    assert min(retry_clock.sleeps) >= 1
-
-
-def test_cost_429_slows_down_again_after_gradual_recovery(retry_clock):
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    starts = []
-    responses = iter([
-        arm_response(429, {"Retry-After": "0"}), arm_response(200),
-        arm_response(200), arm_response(200),
-        arm_response(429, {"Retry-After": "0"}), arm_response(200),
-    ])
-
-    def request(*args, **kwargs):
-        starts.append(retry_clock.now)
-        return next(responses)
-
-    client.session.request.side_effect = request
-    for _ in range(4):
-        client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=1200)
-    assert starts == pytest.approx([0, 30, 60, 90, 117, 171])
-    assert retry_clock.sleeps == pytest.approx([30, 30, 30, 27, 54])
-
-
-@pytest.mark.parametrize("failure", [requests.Timeout("transient"), arm_response(503)])
-def test_cost_recovery_requires_consecutive_successes(retry_clock, failure):
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    client.session.request.side_effect = [
-        arm_response(200), arm_response(200), failure,
-        arm_response(200), arm_response(200), arm_response(200), arm_response(200),
-    ]
-    for _ in range(6):
-        client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=1200)
-    assert retry_clock.sleeps == pytest.approx([5, 5, 30, 5, 5, 4.5])
-
-
 def test_cost_cooldown_survives_failure_and_does_not_delay_other_arm_calls(retry_clock):
     client = ArmClient(arm_credential())
     client.session = Mock()
@@ -630,42 +579,6 @@ def test_cost_cooldown_survives_failure_and_does_not_delay_other_arm_calls(retry
     assert client.session.request.call_count == 3
 
 
-def test_cost_pacing_stays_bounded_and_preserves_cooldown_after_last_attempt(retry_clock):
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    client.session.request.side_effect = [
-        *(arm_response(429, {"Retry-After": "0"}) for _ in range(12)), arm_response(200),
-    ]
-    with pytest.raises(RuntimeError, match="12 attempts"):
-        client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=10000)
-    assert retry_clock.sleeps[:5] == [30, 60, 120, 240, 300]
-    assert max(retry_clock.sleeps) == 300
-    assert len(retry_clock.sleeps) == 11
-    client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=1200)
-    assert retry_clock.sleeps[-1] == 300
-
-
-def test_cost_pacing_honors_success_slot_and_retry_budget(retry_clock):
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    client.session.request.return_value = arm_response(200)
-    client.request("POST", "/providers/Microsoft.CostManagement/query")
-    with pytest.raises(RuntimeError, match="cooldown requires 5.0s"):
-        client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=4)
-    assert client.session.request.call_count == 1
-    assert retry_clock.sleeps == []
-
-
-def test_cost_pagination_without_provider_path_still_uses_pacing(retry_clock):
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    client.session.request.return_value = arm_response(200)
-    client.request("POST", "/next?page=1", cost_management=True)
-    client.request("POST", "/next?page=2", cost_management=True)
-    assert retry_clock.sleeps == [5]
-    assert "cost_management" not in client.session.request.call_args.kwargs
-
-
 def test_cost_token_is_acquired_after_cooldown(retry_clock):
     client = ArmClient(arm_credential())
     token_times = []
@@ -679,25 +592,6 @@ def test_cost_token_is_acquired_after_cooldown(retry_clock):
     client.session.request.side_effect = [arm_response(429, {"Retry-After": "180"}), arm_response(200)]
     client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=1200)
     assert token_times == [0, 180]
-
-
-@pytest.mark.parametrize("server_delay,expected_wait", [("0", 33), ("900", 903)])
-def test_cost_server_cooldown_respects_adaptive_floor_and_has_no_local_cap(
-    retry_clock, monkeypatch, server_delay, expected_wait,
-):
-    monkeypatch.setattr("monitor.random.uniform", lambda lower, upper: 3)
-    client = ArmClient(arm_credential())
-    client.session = Mock()
-    client.session.request.side_effect = [
-        arm_response(429, {
-            "Retry-After": "1",
-            "x-ms-ratelimit-microsoft.consumption-retry-after": server_delay,
-            "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after": server_delay,
-        }),
-        arm_response(200),
-    ]
-    client.request("POST", "/providers/Microsoft.CostManagement/query", retry_budget=1200)
-    assert retry_clock.sleeps == [expected_wait]
 
 
 @pytest.mark.parametrize("failure", [requests.Timeout, requests.ConnectionError])
@@ -1006,3 +900,140 @@ def test_statuses_and_activity_have_distinct_colours() -> None:
     assert monitor.activity_tone("Unknown: metrics query failed") == "purple"
     assert monitor.activity_tone("Not tracked (no usage metric for this resource type)") == "gray"
     assert "Needs review: 3" in page and "1 Unknown, 1 ZeroUsageButIncompleteData, 1 Not found" in page
+
+
+def cost_429(retry_after=None, **remaining):
+    headers = {}
+    if retry_after is not None:
+        headers["x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after"] = str(retry_after)
+    if remaining:
+        headers["x-ms-ratelimit-microsoft.costmanagement-qpu-remaining"] = ",".join(
+            f"{name}:{count}" for name, count in remaining.items()
+        )
+    return arm_response(429, headers)
+
+
+COST_URL = "/subscriptions/sub/providers/Microsoft.CostManagement/query"
+
+
+def test_cost_requests_identify_the_client_and_other_arm_calls_do_not(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.return_value = arm_response(200)
+    client.request("POST", COST_URL)
+    assert client.session.request.call_args.kwargs["headers"]["ClientType"] == "RAISubAuditor"
+    client.request("GET", "/subscriptions/sub/resources")
+    assert "ClientType" not in client.session.request.call_args.kwargs["headers"]
+
+
+def test_cost_requests_are_spaced_ten_seconds_apart(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    starts = []
+
+    def request(*args, **kwargs):
+        starts.append(retry_clock.now)
+        return arm_response(200)
+
+    client.session.request.side_effect = request
+    for subscription in range(4):
+        client.request("POST", f"/subscriptions/{subscription}/providers/Microsoft.CostManagement/query")
+    client.request("POST", "/next?page=2", cost_management=True)
+    assert starts == pytest.approx([0, 10, 20, 30, 40])
+
+
+@pytest.mark.parametrize("server_delay,expected_wait", [("4", 10), ("45", 45), ("300", 300)])
+def test_cost_429_waits_what_the_server_asks_with_a_ten_second_floor(retry_clock, server_delay, expected_wait):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [cost_429(server_delay), arm_response(200)]
+    assert client.request("POST", COST_URL, retry_budget=900).status_code == 200
+    assert retry_clock.sleeps == [expected_wait]
+
+
+def test_short_cost_throttling_retries_until_the_budget_not_a_fixed_attempt_count(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [*(cost_429(5) for _ in range(30)), arm_response(200)]
+    assert client.request("POST", COST_URL, retry_budget=900).status_code == 200
+    assert retry_clock.sleeps == [10] * 30
+
+
+def test_short_cost_throttling_still_stops_at_the_budget(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.return_value = cost_429(5)
+    with pytest.raises(RuntimeError, match="budget exhausted: HTTP 429"):
+        client.request("POST", COST_URL, retry_budget=60)
+    assert sum(retry_clock.sleeps) < 60
+
+
+def test_long_cost_wait_gives_up_at_once_and_keeps_the_cooldown(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [cost_429(1800), arm_response(200)]
+    with pytest.raises(RuntimeError, match="long wait.*HTTP 429|HTTP 429.*long wait"):
+        client.request("POST", COST_URL, retry_budget=10000)
+    assert retry_clock.sleeps == []
+    with pytest.raises(RuntimeError, match="cooldown requires 1800"):
+        client.request("POST", "/subscriptions/other/providers/Microsoft.CostManagement/query", retry_budget=900)
+    assert client.session.request.call_count == 1
+
+
+def test_cost_429_without_retry_header_backs_off_from_ten_seconds(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [cost_429(), cost_429(), cost_429(), arm_response(200)]
+    client.request("POST", COST_URL, retry_budget=900)
+    assert retry_clock.sleeps == [10, 20, 40]
+
+
+@pytest.mark.parametrize("window,count,expected", [
+    ("QueriesPer10Sec", 0, 10), ("QueriesPerMin", 0, 60), ("QueriesPer10Sec", 3, 10),
+])
+def test_empty_quota_window_on_success_delays_the_next_cost_request(retry_clock, window, count, expected):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [
+        arm_response(200, {"x-ms-ratelimit-microsoft.costmanagement-qpu-remaining": f"{window}:{count}"}),
+        arm_response(200),
+    ]
+    client.request("POST", COST_URL)
+    client.request("POST", COST_URL)
+    assert retry_clock.sleeps == [expected]
+
+
+def test_cost_429_logs_which_quota_was_exhausted(retry_clock, caplog):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [
+        arm_response(429, {
+            "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after": "5",
+            "x-ms-ratelimit-microsoft.costmanagement-qpu-remaining": "QueriesPerHour:334,QueriesPerMin:30,QueriesPer10Sec:0",
+            "x-ms-ratelimit-remaining-microsoft.costmanagement-clienttype-requests": "DefaultQuota:1997",
+            "x-ms-ratelimit-remaining-microsoft.costmanagement-entity-requests": "DefaultQuota:3",
+        }),
+        arm_response(200),
+    ]
+    client.request("POST", COST_URL, retry_budget=900)
+    assert "exhausted: QueriesPer10Sec" in caplog.text
+    assert "clienttype=1997" in caplog.text and "entity=3" in caplog.text and "qpu=5s" in caplog.text
+
+
+def test_cost_quota_parsing_handles_absent_and_malformed_headers():
+    assert monitor.cost_quota_remaining({}) == {}
+    assert monitor.cost_quota_remaining({
+        "x-ms-ratelimit-microsoft.costmanagement-qpu-remaining": "QueriesPerHour:x,QueriesPer10Sec:0",
+        "x-ms-ratelimit-remaining-microsoft.costmanagement-tenant-requests": "DefaultQuota:19",
+        "x-ms-ratelimit-remaining-subscription-resource-requests": "1099",
+    }) == {"QueriesPer10Sec": 0, "tenant": 19}
+    assert monitor.cost_quota_wait({}) == 0
+    assert "not reported" in monitor.cost_throttle_summary({})
+
+
+def test_cost_transport_failure_retries_after_the_spacing(retry_clock):
+    client = ArmClient(arm_credential())
+    client.session = Mock()
+    client.session.request.side_effect = [requests.Timeout("slow"), arm_response(200)]
+    assert client.request("POST", COST_URL, retry_budget=900).status_code == 200
+    assert retry_clock.sleeps == [10]

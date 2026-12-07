@@ -837,7 +837,7 @@ def test_job_cost_queries_wait_at_most_the_first_pass_budget(monkeypatch):
     costs.side_effect = [_throttled(), [], _throttled()]
     monitor.main()
     assert {call.kwargs["budget"] for call in costs.call_args_list} == {monitor.COST_FIRST_PASS_BUDGET_SECONDS}
-    assert monitor.COST_FIRST_PASS_BUDGET_SECONDS == 300
+    assert monitor.COST_FIRST_PASS_BUDGET_SECONDS == 900
 
 
 def _throttled():
@@ -1088,3 +1088,73 @@ def test_cost_retry_after_scan_failing_for_any_reason_still_sends_report(monkeyp
     assert SUB1 in subjects[0] and "costs unavailable: HTTP 429" in subjects[0]
     assert SUB2 in subjects[1] and "not scanned" not in subjects[1]
     assert "still unavailable after its scan" in caplog.text
+
+# Dated yesterday so it falls inside the window main() computes from the current time.
+DAILY_ROWS = [{
+    "UsageDate": int((datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")), "Cost": 12.5,
+    "Currency": "USD",
+}]
+
+
+def test_daily_costs_are_fetched_first_for_every_subscription(monkeypatch):
+    costs, _, _, _ = configure_multi_main(monkeypatch)
+    calls = []
+    daily = Mock(side_effect=lambda client, sub, *args, **kwargs: calls.append(("daily", sub)) or DAILY_ROWS)
+    costs.side_effect = lambda client, sub, *args, **kwargs: calls.append(("resource", sub)) or []
+    monkeypatch.setattr(monitor, "daily_cost_rows", daily)
+    monitor.main()
+    assert calls == [("daily", SUB1), ("daily", SUB2), ("resource", SUB1), ("resource", SUB2)]
+    assert {call.kwargs["budget"] for call in daily.call_args_list} == {monitor.COST_FIRST_PASS_BUDGET_SECONDS}
+
+
+def test_per_resource_costs_throttled_still_report_the_subscription_cost(monkeypatch):
+    costs, upload, send, _ = configure_multi_main(monkeypatch)
+    costs.side_effect = [_throttled(), [], _throttled()]
+    monkeypatch.setattr(monitor, "daily_cost_rows", Mock(return_value=DAILY_ROWS))
+    monitor.main()
+    first = send.call_args_list[0].args[1]["html"]
+    assert ">Subscription cost</div>" in first and ">USD 12</div>" in first
+    assert "Per-resource costs unavailable (HTTP 429)." in first and "this report has no costs" not in first
+    report = json.loads(upload.call_args_list[0].args[-1]["json"][0])
+    assert report["costStatus"] == "unavailable" and report["trends"]["cost"]["total"] == 12.5
+
+
+def test_daily_cost_throttled_falls_back_to_resource_attributed_total(monkeypatch):
+    costs, upload, send, _ = configure_multi_main(monkeypatch)
+    costs.side_effect = lambda client, sub, *args, **kwargs: [{
+        "ResourceId": RESOURCE_ID.replace(SUB1, sub), "ResourceType": "unsupported/type", "Cost": 101.4,
+        "Currency": "USD",
+    }]
+    daily = Mock(side_effect=_throttled())
+    monkeypatch.setattr(monitor, "daily_cost_rows", daily)
+    monitor.main()
+    first = send.call_args_list[0].args[1]["html"]
+    assert ">Resource-attributed cost</div>" in first and ">USD 101</div>" in first
+    assert ">Subscription cost</div>" not in first
+    assert "excludes charges not tied to a resource" in first
+    report = json.loads(upload.call_args_list[0].args[-1]["json"][0])
+    assert report["trends"]["cost"]["resourceTotal"] == 101.4
+    assert "HTTP 429" in report["trends"]["cost"]["error"]
+    # Fetched once at the start and retried once before the email, per subscription.
+    assert [call.args[1] for call in daily.call_args_list] == [SUB1, SUB2, SUB1, SUB2]
+
+
+def test_both_cost_queries_throttled_report_no_costs(monkeypatch):
+    costs, _, send, _ = configure_multi_main(monkeypatch)
+    costs.side_effect = [_throttled(), [], _throttled()]
+    monkeypatch.setattr(monitor, "daily_cost_rows", Mock(side_effect=_throttled()))
+    monitor.main()
+    first = send.call_args_list[0].args[1]["html"]
+    assert "Costs unavailable (HTTP 429).</strong>" in first and "this report has no costs" in first
+    assert ">Subscription cost</div>" not in first and ">Resource-attributed cost</div>" not in first
+
+
+def test_collect_trends_reuses_the_daily_costs_fetched_at_the_start(monkeypatch):
+    daily = Mock(side_effect=AssertionError("must not query again"))
+    monkeypatch.setattr(monitor, "daily_cost_rows", daily)
+    monkeypatch.setattr(monitor, "resource_group_inventory", Mock(side_effect=ValueError("skip")))
+    trends = monitor.collect_trends(
+        Mock(), SUB1, START, END, [], [], ([{"UsageDate": int(START.strftime("%Y%m%d")), "Cost": 12.5}], ""),
+    )
+    assert trends["cost"]["total"] == 12.5
+    daily.assert_not_called()
